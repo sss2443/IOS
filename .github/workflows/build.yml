@@ -1,1 +1,128 @@
-# 手揉 MC 启动器：macOS runner 出一个含 Java/基岩双模式的 IPA，另出一个 Windows exe（PCLGE 同源把手）
+# 手揉 MC 启动器：macOS runner 出一个含 Java/基岩双模式的 IPA，另出一个 Windows exe
+#
+# 需要放进仓库的文件：
+#   ios/Launcher.xcodeproj   （scheme: Launcher）
+#   go.mod                  （入口 ./cmd/launcher）或 CMakeLists.txt
+#
+# 产物：MCLauncher.ipa（免签名）、MCLauncher.exe
+name: 构建 MC 启动器
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  IOS_PROJECT: ios/Launcher.xcodeproj
+  IOS_WORKSPACE: ''            # 用了 CocoaPods 就填 ios/Launcher.xcworkspace
+  IOS_SCHEME: Launcher
+  PRODUCT_NAME: MCLauncher
+  MCL_MODES: java,bedrock
+
+jobs:
+  ios-ipa:
+    name: iOS IPA (macOS runner)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 编译 .app 并打包 IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${IOS_WORKSPACE:-}" ] && [ -d "$IOS_WORKSPACE" ]; then
+            PROJ_FLAG="-workspace $IOS_WORKSPACE"
+          elif [ -d "$IOS_PROJECT" ]; then
+            PROJ_FLAG="-project $IOS_PROJECT"
+          else
+            echo "::error::找不到 Xcode 工程 $IOS_PROJECT"
+            exit 1
+          fi
+
+          # 免签名编译真机架构，PROJ_FLAG 故意不加引号以拆成两个参数
+          xcodebuild $PROJ_FLAG \
+            -scheme "$IOS_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            MCL_MODES="$MCL_MODES" \
+            PRODUCT_NAME="$PRODUCT_NAME" \
+            clean build
+
+          # sed -n '1p' 而非 head，避免 pipefail 下 SIGPIPE 误判失败
+          APP="$(find build/DerivedData/Build/Products -maxdepth 2 -type d -name '*.app' | sed -n '1p')"
+          if [ -z "$APP" ]; then echo "::error::没找到 .app"; exit 1; fi
+
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          # IPA = 根目录含 Payload/ 的 zip；-y 保留 framework 符号链接
+          (cd build/ipa && zip -q -r -y "$GITHUB_WORKSPACE/$PRODUCT_NAME.ipa" Payload)
+          unzip -tqq "$PRODUCT_NAME.ipa"
+          ls -lh "$PRODUCT_NAME.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: MCLauncher.ipa       # 改 PRODUCT_NAME 时同步改这里
+          if-no-files-found: error
+
+  windows-exe:
+    name: Windows EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 构建 exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ -f go.mod ]; then
+            # 源码里声明 var MCL_MODES = "" 即可用 -X 注入
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
+              go build -trimpath -ldflags "-s -w -X main.MCL_MODES=$MCL_MODES" \
+              -o "dist/$PRODUCT_NAME.exe" ./cmd/launcher
+          elif [ -f CMakeLists.txt ] || [ -f windows/CMakeLists.txt ]; then
+            SRC=.
+            if [ -f windows/CMakeLists.txt ]; then SRC=windows; fi
+            cmake -S "$SRC" -B build -A x64 -DMCL_MODES="$MCL_MODES"
+            cmake --build build --config Release --parallel
+            cp "$(find build -type f -name '*.exe' | sed -n '1p')" "dist/$PRODUCT_NAME.exe"
+          else
+            echo "::error::需要 go.mod（入口 ./cmd/launcher）或 CMakeLists.txt"
+            exit 1
+          fi
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/*.exe
+          if-no-files-found: error
+
+  release:
+    name: 发布 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ios-ipa, windows-exe]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
