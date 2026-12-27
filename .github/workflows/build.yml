@@ -1,4 +1,4 @@
-# 手搓 MC 启动器：macOS runner 出一个含 Java/基岩双模式的 IPA，另出一个 Windows exe
+# MC 启动器构建：macOS runner 出一个含 Java/基岩双模式的 IPA，另一个 Windows EXE
 #
 # 需要放进仓库的文件：
 #   ios/Launcher.xcodeproj   （scheme: Launcher）
